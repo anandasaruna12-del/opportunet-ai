@@ -1,0 +1,110 @@
+from sklearn.metrics.pairwise import cosine_similarity
+import numpy as np
+from datetime import datetime
+from Backend.models import User
+
+ALL_INTERESTS = [
+    "ai",
+    "web",
+    "data",
+    "blockchain",
+    "cloud",
+    "cyber",
+    "ml"
+]
+
+
+# =====================================================
+# 1. PEER MATCHMAKING AGENT
+# =====================================================
+class PeerMatchmakingAgent:
+    def __init__(self, db):
+        self.db = db
+
+    def _vectorize(self, interests):
+        vector = []
+        interests = interests.lower()
+
+        for i in ALL_INTERESTS:
+            vector.append(1 if i in interests else 0)
+
+        return np.array(vector).reshape(1, -1)
+
+    def find_peers(self, user, context_interest=""):
+        users = self.db.query(User).all()
+
+        # ✅ Merge user interests + context interest safely
+        base_interests = user.interests
+        if context_interest:
+            base_interests = f"{base_interests}, {context_interest}"
+
+        user_vec = self._vectorize(base_interests)
+
+        matches = []
+
+        for u in users:
+            # ❌ skip self
+            if u.email == user.email:
+                continue
+
+            other_vec = self._vectorize(u.interests)
+
+            score = cosine_similarity(user_vec, other_vec)[0][0]
+            score_pct = int(score * 100)
+
+            # ✅ LOWER THRESHOLD (THIS IS THE KEY FIX)
+            if score_pct >= 5:
+                matches.append({
+                    "name": u.name,
+                    "email": u.email,
+                    "match_score": score_pct
+                })
+
+        # ✅ SORT HIGH → LOW
+        matches.sort(key=lambda x: x["match_score"], reverse=True)
+
+        # ✅ LIMIT BUT DO NOT KILL RESULTS
+        return matches[:5]
+
+
+
+# =====================================================
+# 2. REMINDER AGENT
+# =====================================================
+class ReminderAgent:
+    """
+    Goal: Remind users when deadlines are close
+    """
+
+    def check_deadline(self, deadline_str):
+        deadline = datetime.strptime(deadline_str, "%Y-%m-%d")
+        days_left = (deadline - datetime.today()).days
+
+        if days_left < 0:
+            return "Deadline has passed"
+
+        if days_left <= 2:
+            return "Urgent: Deadline in 2 days!"
+
+        if days_left <= 7:
+            return "Reminder: Deadline within a week"
+
+        return "No reminder needed"
+
+
+# =====================================================
+# 3. AUTO APPLY AGENT
+# =====================================================
+class AutoApplyAgent:
+    """
+    Goal: Automatically apply to an event for the user
+    """
+
+    def apply(self, user_email, event_title):
+        # Mock automation (academically valid)
+        return {
+            "status": "Application submitted successfully",
+            "user_email": user_email,
+            "event_title": event_title,
+            "agent": "AutoApplyAgent"
+        }

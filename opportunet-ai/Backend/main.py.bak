@@ -1,0 +1,846 @@
+from fastapi import FastAPI, Depends
+import os
+import sqlite3
+from sqlalchemy.orm import Session
+from Backend.database import SessionLocal, engine
+from Backend.models import Base, User, Event, Interaction
+from Backend.auth import hash_password
+from Backend.models import Interaction
+import numpy as np
+import pandas as pd
+from sklearn.decomposition import TruncatedSVD
+from Backend.rl import get_reward
+from Backend.agents import PeerMatchmakingAgent, ReminderAgent, AutoApplyAgent
+from fastapi.middleware.cors import CORSMiddleware
+from Backend.auth import verify_password
+from fastapi.middleware.cors import CORSMiddleware
+import requests
+from bs4 import BeautifulSoup
+from serpapi import GoogleSearch
+
+
+Base.metadata.create_all(bind=engine)
+
+def init_saved_tables():
+    conn = sqlite3.connect("./opportunet.db")
+    cursor = conn.cursor()
+
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS saved_hackathons (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_email TEXT,
+            title TEXT
+        )
+    """)
+
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS saved_internships (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_email TEXT,
+            title TEXT
+        )
+    """)
+
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS saved_workshops (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_email TEXT,
+            title TEXT
+        )
+    """)
+
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS messages (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            sender TEXT,
+            receiver TEXT,
+            interest TEXT,
+            message TEXT,
+            timestamp DATETIME DEFAULT CURRENT_TIMESTAMP
+        )
+    """)
+
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS evaluation_logs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_email TEXT,
+            item_id TEXT,
+            predicted INTEGER,
+            actual INTEGER
+        )
+    """)
+
+    conn.commit()
+    conn.close()
+
+
+app = FastAPI()
+
+Base.metadata.create_all(bind=engine)
+
+init_saved_tables()
+
+
+
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["http://localhost:5173"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+reminder_agent = ReminderAgent()
+auto_apply_agent = AutoApplyAgent()
+
+def get_db():
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
+
+# ---------------- USER REGISTRATION ----------------
+from pydantic import BaseModel
+
+class RegisterRequest(BaseModel):
+    name: str
+    email: str
+    password: str
+    interests: str
+
+class ChatMessage(BaseModel):
+    sender: str
+    receiver: str
+    interest: str
+    message: str
+
+
+@app.post("/register")
+def register(
+    data: RegisterRequest,
+    db: Session = Depends(get_db)
+):
+    name = data.name
+    email = data.email
+    password = data.password
+    interests = data.interests
+
+    existing_user = db.query(User).filter(User.email == email).first()
+    if existing_user:
+        return {"error": "User already exists"}
+
+    user = User(
+        name=name,
+        email=email,
+        password=hash_password(password),
+        interests=interests
+    )
+
+    db.add(user)
+    db.commit()
+
+    return {"message": "User registered successfully"}
+
+
+@app.get("/login")
+def login(email: str, password: str, db: Session = Depends(get_db)):
+    user = db.query(User).filter(User.email == email).first()
+
+    if not user:
+        return {"error": "User not found"}
+
+    if not verify_password(password, user.password):
+        return {"error": "Invalid password"}
+
+    return {
+        "message": "Login successful",
+        "user": user.name,
+        "email": user.email
+    }
+
+# -------------------------
+# SAMPLE OPPORTUNITY DATA
+# -------------------------
+
+hackathons_data = [
+    {
+        "title": "AI Innovation Hackathon",
+        "organizer": "Google",
+        "mode": "Online",
+        "deadline": "2026-02-10"
+    },
+    {
+        "title": "Smart India Hackathon",
+        "organizer": "Govt of India",
+        "mode": "Offline",
+        "deadline": "2026-03-01"
+    }
+]
+
+workshops_data = [
+    {
+        "title": "Full Stack Web Workshop",
+        "platform": "Udemy",
+        "mode": "Online",
+        "date": "2026-02-15"
+    },
+    {
+        "title": "AI & ML Bootcamp",
+        "platform": "Coursera",
+        "mode": "Online",
+        "date": "2026-02-20"
+    }
+]
+
+internships_data = [
+    {
+        "title": "Software Developer Intern",
+        "company": "Microsoft",
+        "duration": "3 Months",
+        "stipend": "₹25,000"
+    },
+    {
+        "title": "Data Science Intern",
+        "company": "Startup",
+        "duration": "6 Months",
+        "stipend": "₹15,000"
+    }
+]
+
+@app.get("/api/hackathons")
+def get_hackathons():
+    return hackathons_data
+
+
+@app.get("/api/workshops")
+def get_workshops():
+    return workshops_data
+
+
+@app.get("/api/internships")
+def get_internships():
+    return internships_data
+
+
+@app.get("/api/hybrid/hackathons")
+def hybrid_hackathons(interest: str = "", user_email: str | None = None):
+    params = {
+        "engine": "google",
+        "q": f"student hackathons {interest}",
+        "api_key": "3857e152a7ea34dec2493308601eb256c39b498348fa5fce9cda662dc731e76b",
+        "num": 20
+    }
+
+    search = GoogleSearch(params)
+    results = search.get_dict()
+
+    filtered = []
+
+    conn = None
+    cursor = None
+
+    # ✅ Only open DB if user_email is provided
+    if user_email:
+        conn = sqlite3.connect(DB_PATH)
+        cursor = conn.cursor()
+
+    for r in results.get("organic_results", []):
+        title = r.get("title", "").lower()
+
+        if interest.lower() in title or interest == "":
+            hack = {
+                "title": r.get("title"),
+                "link": r.get("link"),
+                "source": "Google Search",
+                "matched_interest": interest
+            }
+
+            filtered.append(hack)
+
+            # ✅ Logging is OPTIONAL
+            if cursor:
+                cursor.execute("""
+                    INSERT INTO evaluation_logs (user_email, item_id, predicted, actual)
+                    VALUES (?, ?, 1, 0)
+                """, (user_email, r.get("title")))
+
+        if len(filtered) == 20:
+            break
+
+    if conn:
+        conn.commit()
+        conn.close()
+
+    return filtered
+
+
+
+@app.get("/api/hybrid/workshops")
+def hybrid_workshops(interest: str = "", user_email: str | None = None):
+    params = {
+        "engine": "google",
+        "q": f"student workshops {interest}",
+        "api_key": "3857e152a7ea34dec2493308601eb256c39b498348fa5fce9cda662dc731e76b",
+        "num": 20
+    }
+
+    search = GoogleSearch(params)
+    results = search.get_dict()
+
+    filtered = []
+
+    conn = None
+    cursor = None
+
+    # ✅ Open DB only if user_email provided
+    if user_email:
+        conn = sqlite3.connect(DB_PATH)
+        cursor = conn.cursor()
+
+    for r in results.get("organic_results", []):
+        title = r.get("title", "").lower()
+
+        if interest.lower() in title or interest == "":
+            workshop = {
+                "title": r.get("title"),
+                "link": r.get("link"),
+                "source": "Google Search",
+                "matched_interest": interest
+            }
+
+            filtered.append(workshop)
+
+            # ✅ OPTIONAL logging
+            if cursor:
+                cursor.execute("""
+                    INSERT INTO evaluation_logs (user_email, item_id, predicted, actual)
+                    VALUES (?, ?, 1, 0)
+                """, (user_email, r.get("title")))
+
+        if len(filtered) == 20:
+            break
+
+    if conn:
+        conn.commit()
+        conn.close()
+
+    return filtered
+
+
+
+@app.get("/api/hybrid/internships")
+def hybrid_internships(interest: str = "", user_email: str | None = None):
+    params = {
+        "engine": "google",
+        "q": f"student internships {interest}",
+        "api_key": "3857e152a7ea34dec2493308601eb256c39b498348fa5fce9cda662dc731e76b",
+        "num": 20
+    }
+
+    search = GoogleSearch(params)
+    results = search.get_dict()
+
+    filtered = []
+
+    conn = None
+    cursor = None
+
+    # ✅ Open DB only if user_email provided
+    if user_email:
+        conn = sqlite3.connect(DB_PATH)
+        cursor = conn.cursor()
+
+    for r in results.get("organic_results", []):
+        title = r.get("title", "").lower()
+
+        if interest.lower() in title or interest == "":
+            internship = {
+                "title": r.get("title"),
+                "link": r.get("link"),
+                "source": "Google Search",
+                "matched_interest": interest
+            }
+
+            filtered.append(internship)
+
+            # ✅ OPTIONAL logging
+            if cursor:
+                cursor.execute("""
+                    INSERT INTO evaluation_logs (user_email, item_id, predicted, actual)
+                    VALUES (?, ?, 1, 0)
+                """, (user_email, r.get("title")))
+
+        if len(filtered) == 20:
+            break
+
+    if conn:
+        conn.commit()
+        conn.close()
+
+    return filtered
+
+
+@app.get("/agent/peers")
+def agent_peers(email: str, interest: str = "", db: Session = Depends(get_db)):
+    peer_agent = PeerMatchmakingAgent(db)
+
+    user = db.query(User).filter(User.email == email).first()
+    if not user:
+        return {"error": "User not found"}
+
+    matches = peer_agent.find_peers(user, interest)
+
+    return {
+        "user": user.name,
+        "agent": "PeerMatchmakingAgent",
+        "recommended_peers": matches
+    }
+
+
+@app.post("/api/hackathons/save")
+def save_hackathon(user_email: str, title: str):
+    conn = sqlite3.connect("opportunet.db")
+    cursor = conn.cursor()
+
+    cursor.execute(
+        "SELECT * FROM saved_hackathons WHERE user_email = ? AND title = ?",
+        (user_email, title),
+    )
+
+    if cursor.fetchone():
+        conn.close()
+        return {"message": "Already saved"}
+
+    cursor.execute(
+        "INSERT INTO saved_hackathons (user_email, title) VALUES (?, ?)",
+        (user_email, title),
+    )
+
+    conn.commit()
+    conn.close()
+
+    return {"message": "Hackathon saved"}
+
+@app.get("/api/hackathons/saved")
+def get_saved_hackathons(user_email: str):
+    conn = sqlite3.connect("opportunet.db")
+    cursor = conn.cursor()
+
+    cursor.execute(
+        "SELECT title FROM saved_hackathons WHERE user_email = ?",
+        (user_email,),
+    )
+
+    rows = cursor.fetchall()
+    conn.close()
+
+    return [{"title": r[0]} for r in rows]
+
+@app.get("/api/hackathons/saved/count")
+def saved_count(user_email: str):
+    conn = sqlite3.connect("opportunet.db")
+    cursor = conn.cursor()
+
+    cursor.execute(
+        "SELECT COUNT(*) FROM saved_hackathons WHERE user_email = ?",
+        (user_email,),
+    )
+
+    count = cursor.fetchone()[0]
+    conn.close()
+
+    return {"count": count}
+
+@app.delete("/api/hackathons/unsave")
+def unsave_hackathon(user_email: str, title: str):
+    conn = sqlite3.connect("opportunet.db")
+    cursor = conn.cursor()
+
+    cursor.execute(
+        "DELETE FROM saved_hackathons WHERE user_email = ? AND title = ?",
+        (user_email, title),
+    )
+
+    conn.commit()
+    conn.close()
+
+    return {"message": "Removed"}
+
+# ===================== INTERNSHIPS =====================
+
+@app.post("/api/internships/save")
+def save_internship(user_email: str, title: str):
+    conn = sqlite3.connect("opportunet.db")
+    cursor = conn.cursor()
+
+    cursor.execute(
+        "SELECT * FROM saved_internships WHERE user_email = ? AND title = ?",
+        (user_email, title),
+    )
+
+    if cursor.fetchone():
+        conn.close()
+        return {"message": "Already saved"}
+
+    cursor.execute(
+        "INSERT INTO saved_internships (user_email, title) VALUES (?, ?)",
+        (user_email, title),
+    )
+
+    conn.commit()
+    conn.close()
+
+    return {"message": "Internship saved"}
+
+
+@app.get("/api/internships/saved")
+def get_saved_internships(user_email: str):
+    conn = sqlite3.connect("opportunet.db")
+    cursor = conn.cursor()
+
+    cursor.execute(
+        "SELECT title FROM saved_internships WHERE user_email = ?",
+        (user_email,),
+    )
+
+    rows = cursor.fetchall()
+    conn.close()
+
+    return [{"title": r[0]} for r in rows]
+
+
+@app.get("/api/internships/saved/count")
+def internships_saved_count(user_email: str):
+    conn = sqlite3.connect("opportunet.db")
+    cursor = conn.cursor()
+
+    cursor.execute(
+        "SELECT COUNT(*) FROM saved_internships WHERE user_email = ?",
+        (user_email,),
+    )
+
+    count = cursor.fetchone()[0]
+    conn.close()
+
+    return {"count": count}
+
+
+@app.delete("/api/internships/unsave")
+def unsave_internship(user_email: str, title: str):
+    conn = sqlite3.connect("opportunet.db")
+    cursor = conn.cursor()
+
+    cursor.execute(
+        "DELETE FROM saved_internships WHERE user_email = ? AND title = ?",
+        (user_email, title),
+    )
+
+    conn.commit()
+    conn.close()
+
+    return {"message": "Removed"}
+
+# ===================== WORKSHOPS =====================
+
+@app.post("/api/workshops/save")
+def save_workshop(user_email: str, title: str):
+    conn = sqlite3.connect("opportunet.db")
+    cursor = conn.cursor()
+
+    cursor.execute(
+        "SELECT * FROM saved_workshops WHERE user_email = ? AND title = ?",
+        (user_email, title),
+    )
+
+    if cursor.fetchone():
+        conn.close()
+        return {"message": "Already saved"}
+
+    cursor.execute(
+        "INSERT INTO saved_workshops (user_email, title) VALUES (?, ?)",
+        (user_email, title),
+    )
+
+    conn.commit()
+    conn.close()
+
+    return {"message": "Workshop saved"}
+
+
+@app.get("/api/workshops/saved")
+def get_saved_workshops(user_email: str):
+    conn = sqlite3.connect("opportunet.db")
+    cursor = conn.cursor()
+
+    cursor.execute(
+        "SELECT title FROM saved_workshops WHERE user_email = ?",
+        (user_email,),
+    )
+
+    rows = cursor.fetchall()
+    conn.close()
+
+    return [{"title": r[0]} for r in rows]
+
+
+@app.get("/api/workshops/saved/count")
+def workshops_saved_count(user_email: str):
+    conn = sqlite3.connect("opportunet.db")
+    cursor = conn.cursor()
+
+    cursor.execute(
+        "SELECT COUNT(*) FROM saved_workshops WHERE user_email = ?",
+        (user_email,),
+    )
+
+    count = cursor.fetchone()[0]
+    conn.close()
+
+    return {"count": count}
+
+
+@app.delete("/api/workshops/unsave")
+def unsave_workshop(user_email: str, title: str):
+    conn = sqlite3.connect("opportunet.db")
+    cursor = conn.cursor()
+
+    cursor.execute(
+        "DELETE FROM saved_workshops WHERE user_email = ? AND title = ?",
+        (user_email, title),
+    )
+
+    conn.commit()
+    conn.close()
+
+    return {"message": "Removed"}
+
+
+
+@app.post("/api/chat/send")
+def send_message(data: ChatMessage):
+    conn = sqlite3.connect("opportunet.db")
+    cursor = conn.cursor()
+
+    cursor.execute(
+        "INSERT INTO messages (sender, receiver, interest, message) VALUES (?, ?, ?, ?)",
+        (data.sender, data.receiver, data.interest, data.message)
+    )
+
+    conn.commit()
+    conn.close()
+
+    return {"status": "sent"}
+
+
+@app.get("/api/chat/messages")
+def get_messages(user1: str, user2: str, interest: str):
+    conn = sqlite3.connect("opportunet.db")
+    cursor = conn.cursor()
+
+    cursor.execute("""
+        SELECT sender, message, timestamp
+        FROM messages
+        WHERE
+        interest = ?
+        AND (
+            (sender = ? AND receiver = ?)
+            OR
+            (sender = ? AND receiver = ?)
+        )
+        ORDER BY timestamp ASC
+    """, (interest, user1, user2, user2, user1))
+
+    rows = cursor.fetchall()
+    conn.close()
+
+    return [
+        {
+            "sender": r[0],
+            "message": r[1],
+            "timestamp": r[2]
+        }
+        for r in rows
+    ]
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+# ---------------- ADD EVENTS (ONE TIME) ----------------
+@app.get("/add-event")
+def add_event(title: str, tag: str, db: Session = Depends(get_db)):
+    if not title or not tag:
+        return {"error": "Title and tag are required"}
+
+    existing_event = db.query(Event).filter(Event.title == title).first()
+    if existing_event:
+        return {"error": "Event already exists"}
+
+    event = Event(title=title, tag=tag)
+    db.add(event)
+    db.commit()
+
+    return {"message": "Event added"}
+
+
+# ---------------- RECOMMENDER SYSTEM ----------------
+@app.get("/recommend/{email}")
+def recommend(email: str, db: Session = Depends(get_db)):
+    user = db.query(User).filter(User.email == email).first()
+    if not user:
+        return {"error": "User not found"}
+
+    user_interests = user.interests.split(",")
+
+    events = db.query(Event).all()
+    recommended = []
+
+    for event in events:
+        if event.tag in user_interests:
+            recommended.append(event.title)
+
+    return {
+        "user": user.name,
+        "recommended_events": recommended
+    }
+
+@app.post("/interact")
+def interact(user_email: str, event_title: str, action: str, db: Session = Depends(get_db)):
+    user = db.query(User).filter(User.email == user_email).first()
+    event = db.query(Event).filter(Event.title == event_title).first()
+
+    if not user or not event:
+        return {"error": "User or Event not found"}
+
+    reward = get_reward(action)
+
+    interaction = Interaction(
+        user_id=user.id,
+        event_id=event.id,
+        action=action,
+        reward=reward
+    )
+
+    db.add(interaction)
+    db.commit()
+
+    return {"message": "Interaction recorded", "reward": reward}
+
+
+@app.get("/ml-recommend/{email}")
+def ml_recommend(email: str, db: Session = Depends(get_db)):
+    users = db.query(User).all()
+    events = db.query(Event).all()
+    interactions = db.query(Interaction).all()
+
+    if not interactions:
+        return {"message": "Not enough data yet"}
+
+    user_ids = {u.id: idx for idx, u in enumerate(users)}
+    event_ids = {e.id: idx for idx, e in enumerate(events)}
+
+    matrix = np.zeros((len(users), len(events)))
+
+    for i in interactions:
+        matrix[user_ids[i.user_id]][event_ids[i.event_id]] += i.reward
+
+    svd = TruncatedSVD(n_components=2)
+    latent = svd.fit_transform(matrix)
+    scores = np.dot(latent, svd.components_)
+
+    user = db.query(User).filter(User.email == email).first()
+    user_index = user_ids[user.id]
+
+    ranked_events = np.argsort(scores[user_index])[::-1]
+
+    seen = set()
+    recommendations = []
+
+    for i in ranked_events:
+        title = events[i].title
+        if title not in seen:
+            recommendations.append(title)
+            seen.add(title)
+        if len(recommendations) == 3:
+            break
+
+    return {
+        "user": user.name,
+        "ml_recommendations": recommendations
+    }
+@app.get("/")
+def home():
+    return {"message": "OpportuNet AI Backend is running"}
+
+
+@app.get("/agent/reminder")
+def agent_reminder(deadline: str):
+    message = reminder_agent.check_deadline(deadline)
+
+    return {
+        "agent": "ReminderAgent",
+        "message": message
+    }
+@app.get("/agent/auto-apply")
+def agent_auto_apply(user_email: str, event_title: str):
+    return auto_apply_agent.apply(user_email, event_title)
+@app.post("/add-opportunity")
+def add_opportunity(
+    title: str,
+    category: str,
+    tag: str,
+    db: Session = Depends(get_db)
+):
+    event = Event(
+        title=title,
+        category=category.lower(),
+        tag=tag.lower()
+    )
+    db.add(event)
+    db.commit()
+    return {"message": "Opportunity added"}
+@app.get("/recommend/opportunities")
+def recommend_opportunities(
+    email: str,
+    db: Session = Depends(get_db)
+):
+    user = db.query(User).filter(User.email == email).first()
+    if not user:
+        return {"error": "User not found"}
+
+    user_interests = [
+        i.strip().lower() for i in user.interests.split(",")
+    ]
+
+    events = db.query(Event).all()
+
+    recommendations = []
+
+    for event in events:
+        if event.tag in user_interests:
+            recommendations.append({
+                "title": event.title,
+                "category": event.category,
+                "tag": event.tag
+            })
+
+    return {
+        "user": user.name,
+        "recommended_opportunities": recommendations
+    }
